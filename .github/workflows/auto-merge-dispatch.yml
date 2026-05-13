@@ -1,0 +1,94 @@
+name: Auto-merge Dependabot PR
+
+# Invoked by the weekly triage routine (or any external agent) when a Dependabot PR is
+# classified as auto-merge eligible — typically patch/minor + green CI on a non-sensitive
+# package. Runs with a cross-repo PAT so it can act on any repo owned by
+# ${{ github.repository_owner }}.
+#
+# Required secret: DEPENDABOT_READ_PAT — a PAT with `repo` scope (so it can merge PRs
+# in other repos owned by the same account/org).
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: 'Target repo name (under the owner of this tracking repo)'
+        required: true
+        type: string
+      pr_number:
+        description: 'PR number to enable auto-merge on'
+        required: true
+        type: string
+
+permissions: {}  # we use the PAT exclusively; no GITHUB_TOKEN scope needed
+
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      OWNER: ${{ github.repository_owner }}
+    steps:
+      - name: Validate and enable auto-merge
+        env:
+          GH_TOKEN: ${{ secrets.DEPENDABOT_READ_PAT }}
+          INPUT_REPO: ${{ inputs.repo }}
+          INPUT_PR: ${{ inputs.pr_number }}
+        run: |
+          set -euo pipefail
+
+          # Validate inputs (defense-in-depth against malformed dispatches)
+          if [[ ! "$INPUT_REPO" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+            echo "::error::Invalid repo name: $INPUT_REPO"
+            exit 1
+          fi
+          if [[ ! "$INPUT_PR" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid PR number: $INPUT_PR"
+            exit 1
+          fi
+
+          TARGET="$OWNER/$INPUT_REPO"
+          echo "Target: $TARGET #$INPUT_PR"
+
+          # Confirm PR author is Dependabot before merging anything
+          AUTHOR=$(gh pr view "$INPUT_PR" --repo "$TARGET" --json author --jq '.author.login')
+          if [[ "$AUTHOR" != *dependabot* ]]; then
+            echo "::error::Refusing to auto-merge PR by '$AUTHOR' — only Dependabot PRs are allowed"
+            exit 1
+          fi
+
+          # Re-fetch CI status before merging. The routine already gated on green CI at
+          # decision time, but a small race window exists between decision and dispatch.
+          # We don't use `gh pr merge --auto` because GitHub Free doesn't allow it on
+          # private repos — direct merge with an immediate CI check covers all plans.
+          STATES=$(gh pr view "$INPUT_PR" --repo "$TARGET" --json statusCheckRollup \
+            --jq '.statusCheckRollup | map((.conclusion // .state) | ascii_downcase)')
+          CHECK_COUNT=$(echo "$STATES" | jq 'length')
+          BAD=$(echo "$STATES" | jq '[.[] | select(. != "success" and . != "skipped" and . != "neutral")]')
+          BAD_COUNT=$(echo "$BAD" | jq 'length')
+
+          if [ "$CHECK_COUNT" -eq 0 ]; then
+            echo "::warning::No CI checks on $TARGET #$INPUT_PR — skipping merge"
+            gh pr comment "$INPUT_PR" --repo "$TARGET" \
+              --body "⚠️ No CI checks found on this PR. The Dependabot triage refused to merge without a green signal. Please review manually."
+            exit 0
+          fi
+
+          if [ "$BAD_COUNT" -gt 0 ]; then
+            BAD_LIST=$(echo "$BAD" | jq -r 'join(", ")')
+            echo "::warning::Non-green CI on $TARGET #$INPUT_PR: $BAD_LIST"
+            gh pr comment "$INPUT_PR" --repo "$TARGET" \
+              --body "⚠️ CI is no longer all-green ($BAD_LIST). The Dependabot triage refused to merge — please review."
+            exit 0
+          fi
+
+          # All checks green — merge directly.
+          if gh pr merge "$INPUT_PR" --squash --repo "$TARGET" 2>err.log; then
+            echo "::notice::Merged $TARGET #$INPUT_PR"
+          else
+            ERR=$(cat err.log)
+            echo "::error::Merge failed on $TARGET #$INPUT_PR — $ERR"
+            gh pr comment "$INPUT_PR" --repo "$TARGET" \
+              --body "❌ Auto-merge failed: \`$ERR\`. Please merge manually."
+            exit 1
+          fi

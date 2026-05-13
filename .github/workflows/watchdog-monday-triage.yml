@@ -1,0 +1,111 @@
+name: Watchdog - Monday triage routine
+
+# Verifies the weekly triage routine actually fired on Monday by checking this repo for
+# a `triage`-labeled issue created since last Monday. Runs Thursday 13:00 UTC, giving
+# a 3-day buffer for GitHub Actions cron delays.
+#
+# If no triage issue exists, opens a `routine-missed` issue so you notice.
+#
+# Optional repo variable: CLAUDE_ROUTINE_URL — if set, the alert issue will link to it
+# (e.g., a Claude routine, n8n workflow, or whichever scheduled agent runs the triage).
+
+on:
+  schedule:
+    - cron: '0 13 * * 4'  # Thursday 13:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      REPO: ${{ github.repository }}
+      ROUTINE_URL: ${{ vars.CLAUDE_ROUTINE_URL }}
+      SERVER_URL: ${{ github.server_url }}
+    steps:
+      - name: Check that Monday's triage issue exists
+        env:
+          GH_TOKEN: ${{ secrets.DEPENDABOT_READ_PAT }}
+        run: |
+          set -euo pipefail
+
+          LAST_MONDAY=$(date -d 'last Monday' +%Y-%m-%d)
+          THIS_THURSDAY=$(date -u +%Y-%m-%d)
+          echo "Checking $REPO for triage issues created on or after $LAST_MONDAY..."
+
+          COUNT=$(gh issue list \
+            --repo "$REPO" \
+            --label triage \
+            --search "created:>=${LAST_MONDAY}" \
+            --state all \
+            --json number \
+            --jq 'length')
+
+          echo "Found $COUNT triage issue(s) since $LAST_MONDAY"
+
+          if [ "$COUNT" != "0" ]; then
+            echo "✅ Monday triage issue exists — routine is healthy."
+            exit 0
+          fi
+
+          echo "⚠️  No triage issue created — opening watchdog alert"
+
+          # Don't double-alert if a routine-missed issue already exists for this week
+          EXISTING=$(gh issue list \
+            --repo "$REPO" \
+            --label routine-missed \
+            --search "created:>=${LAST_MONDAY}" \
+            --state open \
+            --json number \
+            --jq 'length')
+
+          if [ "$EXISTING" != "0" ]; then
+            echo "ℹ️  Existing routine-missed issue already open for this week, skipping"
+            exit 0
+          fi
+
+          # Build the optional routine-link line if CLAUDE_ROUTINE_URL is configured.
+          if [ -n "$ROUTINE_URL" ]; then
+            ROUTINE_LINE="1. **Triage agent status:** $ROUTINE_URL — was it fired? Did it error?"
+          else
+            ROUTINE_LINE="1. **Triage agent status:** check whichever scheduled agent runs your weekly triage. (Set repo variable \`CLAUDE_ROUTINE_URL\` to display its link here.)"
+          fi
+
+          gh issue create \
+            --repo "$REPO" \
+            --label routine-missed \
+            --title "⚠️ Weekly Dependabot triage missed — week of ${LAST_MONDAY}" \
+            --body "$(cat <<EOF
+          Watchdog detected **no triage issue** created in this repo since ${LAST_MONDAY}.
+
+          The weekly triage routine (scheduled for Mondays) likely did not fire as expected. As of $(date -u +%Y-%m-%dT%H:%M:%SZ), no \`triage\`-labeled issue exists.
+
+          ## Things to check
+
+          ${ROUTINE_LINE}
+          2. **Alert-fetch workflow runs:** ${SERVER_URL}/${REPO}/actions/workflows/fetch-dependabot-alerts.yml
+             - Did Monday's run complete? Did it produce a fresh \`data/alerts.json\` on the \`state\` branch?
+          3. **decisions.md (on the \`state\` branch):** does its "Run History" have a recent entry?
+
+          ## Likely causes
+
+          - Scheduled agent got disabled or its auth expired
+          - GitHub Actions cron delays slipped the workflow into Tuesday
+          - PAT (\`DEPENDABOT_READ_PAT\`) expired or lost scope
+
+          ## Recovery
+
+          Manually re-run the fetch workflow:
+
+          \`\`\`
+          gh workflow run fetch-dependabot-alerts.yml --repo ${REPO}
+          \`\`\`
+
+          Then trigger your scheduled triage agent manually. Close this issue when Monday's routine is back on track.
+          EOF
+          )"
+
+          echo "Watchdog issue created."

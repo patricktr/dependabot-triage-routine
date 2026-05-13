@@ -1,0 +1,158 @@
+name: Fetch Dependabot Alerts
+
+# Scans every non-archived, recently-pushed repo owned by ${{ github.repository_owner }},
+# pulls open Dependabot alerts for each, and snapshots the result to data/alerts.json on
+# the `state` branch.
+#
+# The `state` branch is an orphan branch — it holds runtime data only and shares no history
+# with the default branch. This keeps personal snapshots out of the source-code branch so
+# the repo can be safely shared/forked upstream.
+#
+# Setup (see README for full details):
+#   - Add a PAT named DEPENDABOT_READ_PAT (scopes: repo, security_events) as a repo secret.
+#   - Enable Dependabot alerts on the repos you want scanned.
+#   - First successful run bootstraps the `state` branch automatically.
+
+on:
+  schedule:
+    - cron: '0 12 * * 1'  # Mondays 12:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fetch-alerts
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    env:
+      OWNER: ${{ github.repository_owner }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Prepare state branch worktree
+        run: |
+          set -euo pipefail
+
+          if git ls-remote --exit-code --heads origin state >/dev/null 2>&1; then
+            # State branch exists upstream — check it out into a worktree
+            git fetch origin state:refs/remotes/origin/state
+            git worktree add ../state origin/state
+            git -C ../state checkout -B state
+          else
+            # First run on a fresh fork: bootstrap an orphan `state` branch
+            echo "No state branch found on origin — bootstrapping orphan branch"
+            git worktree add --detach ../state HEAD
+            git -C ../state checkout --orphan state
+            git -C ../state rm -rf . >/dev/null 2>&1 || true
+            mkdir -p ../state/data
+            # Seed decisions.md from the template on the default branch
+            if [ -f decisions.md.example ]; then
+              cp decisions.md.example ../state/decisions.md
+            fi
+          fi
+
+      - name: Fetch alerts across all repos
+        working-directory: ../state
+        env:
+          GH_TOKEN: ${{ secrets.DEPENDABOT_READ_PAT }}
+        run: |
+          set -euo pipefail
+          mkdir -p data
+
+          TWELVE_MO_AGO=$(date -u -d '12 months ago' +%s)
+
+          REPOS_RAW=$(gh repo list "$OWNER" --limit 200 --json name,isArchived,pushedAt)
+          echo "Found $(echo "$REPOS_RAW" | jq 'length') repos under $OWNER"
+          SCANNED=$(echo "$REPOS_RAW" | jq "[.[] | select(.isArchived == false) | select((.pushedAt | fromdateiso8601) > $TWELVE_MO_AGO) | .name]")
+          ARCHIVED=$(echo "$REPOS_RAW" | jq "[.[] | select(.isArchived) | .name]")
+          STALE=$(echo "$REPOS_RAW" | jq "[.[] | select(.isArchived == false) | select((.pushedAt | fromdateiso8601) <= $TWELVE_MO_AGO) | .name]")
+
+          # Identify scanned repos that don't have .github/dependabot.yml committed.
+          # These are "missing config" — Dependabot can't open version-update PRs there.
+          UNCONFIGURED='[]'
+          for repo in $(echo "$SCANNED" | jq -r '.[]'); do
+            if ! gh api "/repos/$OWNER/$repo/contents/.github/dependabot.yml" --silent >/dev/null 2>&1; then
+              UNCONFIGURED=$(echo "$UNCONFIGURED" | jq --arg r "$repo" '. + [$r]')
+            fi
+          done
+          echo "Unconfigured repos: $UNCONFIGURED"
+
+          jq -n \
+            --arg generated_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg owner "$OWNER" \
+            --argjson scanned "$SCANNED" \
+            --argjson archived "$ARCHIVED" \
+            --argjson stale "$STALE" \
+            --argjson unconfigured "$UNCONFIGURED" \
+            '{generated_at: $generated_at, owner: $owner, repos_scanned: $scanned, repos_skipped: {archived: $archived, stale: $stale}, _unconfigured: $unconfigured, _errors: {}, alerts: {}}' \
+            > data/alerts.json
+
+          for repo in $(echo "$SCANNED" | jq -r '.[]'); do
+            echo "Fetching $repo..."
+
+            # `gh api --paginate` concatenates each page's JSON array as a
+            # separate value (`[...][...][...]`), and `--jq` would apply the
+            # filter per-page producing multiple values instead of one.
+            # So: skip --jq, capture raw multi-array stream, then slurp with
+            # `jq -s 'add // []'` to merge into a single array.
+            #
+            # Capture stderr separately so we can distinguish "Dependabot not
+            # enabled" (404/403 — expected; treat as 0 alerts) from real
+            # failures (rate limits, 5xx, scope errors) which we record under
+            # ._errors so the routine can surface them.
+            if RAW=$(gh api --paginate "/repos/$OWNER/$repo/dependabot/alerts?per_page=100" 2>/tmp/gh-err); then
+              ERR=""
+            else
+              ERR=$(cat /tmp/gh-err)
+              RAW=""
+            fi
+
+            # Write to a temp file rather than passing as argv — a single repo
+            # can have hundreds of alerts (~hundreds of KB), which exceeds
+            # ARG_MAX when passed via --argjson.
+            if [ -z "$ERR" ] && echo "$RAW" | jq -s -e 'length == 0 or all(type == "array")' >/dev/null 2>&1; then
+              echo "$RAW" | jq -s 'add // [] | [.[] | select(.state == "open")]' > /tmp/alerts-batch.json
+              jq --arg repo "$repo" --slurpfile alerts /tmp/alerts-batch.json \
+                '.alerts[$repo] = $alerts[0]' data/alerts.json > data/alerts.tmp
+              mv data/alerts.tmp data/alerts.json
+            elif [ -n "$ERR" ] && echo "$ERR" | grep -qE 'HTTP (404|403).*(Dependabot|not enabled|disabled)'; then
+              echo "  ℹ️  $repo: Dependabot not enabled (per gh api). Recording 0 alerts."
+              echo '[]' > /tmp/alerts-batch.json
+              jq --arg repo "$repo" --slurpfile alerts /tmp/alerts-batch.json \
+                '.alerts[$repo] = $alerts[0]' data/alerts.json > data/alerts.tmp
+              mv data/alerts.tmp data/alerts.json
+            elif [ -n "$ERR" ]; then
+              echo "  ⚠️  $repo: gh api failed — $ERR"
+              REASON=$(echo "$ERR" | tr '\n' ' ' | head -c 500)
+              jq --arg repo "$repo" --arg reason "$REASON" \
+                '._errors[$repo] = $reason' data/alerts.json > data/alerts.tmp
+              mv data/alerts.tmp data/alerts.json
+            else
+              echo "  ⚠️  $repo: response was not a JSON array (unexpected shape). Recording 0 alerts and noting error."
+              jq --arg repo "$repo" --arg reason "Unexpected response shape from gh api" \
+                '._errors[$repo] = $reason | .alerts[$repo] = []' data/alerts.json > data/alerts.tmp
+              mv data/alerts.tmp data/alerts.json
+            fi
+          done
+
+      - name: Commit and push state branch
+        working-directory: ../state
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          # decisions.md may not exist on first run if no template was provided — ignore.
+          git add data/
+          git add decisions.md 2>/dev/null || true
+          if git diff --cached --quiet; then
+            echo "No changes"
+          else
+            git commit -m "Update Dependabot alert snapshot — $(date -u +%Y-%m-%d)"
+            git push origin state
+          fi

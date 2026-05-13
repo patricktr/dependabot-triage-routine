@@ -1,0 +1,8 @@
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Local-only files — runtime state lives on the `state` branch, never on the default branch.
+data/
+decisions.md
