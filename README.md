@@ -126,7 +126,7 @@ straight to the agent's status page when it misfires.
 
 The triage step lives outside this repo so you can plug in whichever scheduled-agent
 system you already use. The most turnkey path is a **Claude routine** — a scheduled
-Claude Code session with GitHub MCP access — but n8n + Anthropic API, a self-hosted
+Claude Code session with Bash + `gh` CLI access — but n8n + Anthropic API, a self-hosted
 cron + your own LLM, or another GitHub Actions cron in this repo all work too.
 
 **Schedule:** weekly, ~1 hour after Monday's fetch workflow completes (e.g., Monday
@@ -283,8 +283,9 @@ Hard rules:
 - If `gh` hits rate limits, pause and continue rather than failing the run
 - Critical-severity ALWAYS gets a separate urgent issue (step 7), no exceptions
 
-Use the GitHub MCP server scoped to {OWNER}/dependabot-triage-routine and the target
-repos.
+All operations above use the `gh` CLI. Your routine needs Bash access and a GitHub
+token (same scopes as DEPENDABOT_READ_PAT: `repo` + `security_events`) available as
+`GH_TOKEN` or pre-authenticated via `gh auth login`.
 ```
 
 ### Adapting to other agents
