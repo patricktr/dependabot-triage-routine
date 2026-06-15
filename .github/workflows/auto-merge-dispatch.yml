@@ -61,10 +61,15 @@ jobs:
           # decision time, but a small race window exists between decision and dispatch.
           # We don't use `gh pr merge --auto` because GitHub Free doesn't allow it on
           # private repos — direct merge with an immediate CI check covers all plans.
-          STATES=$(gh pr view "$INPUT_PR" --repo "$TARGET" --json statusCheckRollup \
-            --jq '.statusCheckRollup | map((.conclusion // .state) | ascii_downcase)')
-          CHECK_COUNT=$(echo "$STATES" | jq 'length')
-          BAD=$(echo "$STATES" | jq '[.[] | select(. != "success" and . != "skipped" and . != "neutral")]')
+          #
+          # Use `gh pr checks` (REST) rather than `gh pr view --json statusCheckRollup`
+          # (GraphQL): the GraphQL path requires extra PAT permissions for commit-status
+          # contexts (e.g. Vercel preview deployments) that DEPENDABOT_READ_PAT often
+          # lacks, producing "Resource not accessible by personal access token" errors
+          # mid-script. `gh pr checks` works with the standard `repo` scope.
+          CHECKS=$(gh pr checks "$INPUT_PR" --repo "$TARGET" --json bucket,name)
+          CHECK_COUNT=$(echo "$CHECKS" | jq 'length')
+          BAD=$(echo "$CHECKS" | jq '[.[] | select(.bucket != "pass" and .bucket != "skipping")]')
           BAD_COUNT=$(echo "$BAD" | jq 'length')
 
           if [ "$CHECK_COUNT" -eq 0 ]; then
@@ -75,7 +80,7 @@ jobs:
           fi
 
           if [ "$BAD_COUNT" -gt 0 ]; then
-            BAD_LIST=$(echo "$BAD" | jq -r 'join(", ")')
+            BAD_LIST=$(echo "$BAD" | jq -r 'map("\(.name) (\(.bucket))") | join(", ")')
             echo "::warning::Non-green CI on $TARGET #$INPUT_PR: $BAD_LIST"
             gh pr comment "$INPUT_PR" --repo "$TARGET" \
               --body "⚠️ CI is no longer all-green ($BAD_LIST). The Dependabot triage refused to merge — please review."
